@@ -1,0 +1,14 @@
+[project]
+name = "prediction-market-odds-skill"
+version = "0.1.0"
+description = "Codex/Claude skill and CLI for prediction-market odds from Polymarket and Kalshi."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+authors = [
+  { name = "Renjie Liu" }
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

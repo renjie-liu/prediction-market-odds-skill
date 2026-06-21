@@ -1,0 +1,4 @@
+interface:
+  display_name: "Prediction Market Odds"
+  short_description: "Search Polymarket and Kalshi odds"
+  default_prompt: "Use $prediction-market-odds to search related prediction markets and convert odds into implied probabilities."
