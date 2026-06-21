@@ -328,10 +328,17 @@ def fetch_kalshi_series(categories=None):
 
 def rank_kalshi_series(series, query, top_n=12):
     """Rank series by how many query terms appear in their title, best first.
+    Returns a list of `(ticker, match_count)` pairs.
 
     Kalshi has no full-text market search, but series titles are descriptive
     (e.g. 'Fed rate cut', 'Fed funds rate'), so matching them is the reliable
-    way to reach topical markets without paging the sports-heavy catalog."""
+    way to reach topical markets without paging the sports-heavy catalog.
+
+    Weak partial matches are dropped when stronger matches exist: a query like
+    'fed rate cut' otherwise pulls in 'Next Fed rate hike' (matches 'fed' +
+    'rate'), whose high-volume markets would then outrank the actual rate-cut
+    market. The `match_count` is carried downstream so the final ranking can
+    prefer the series that match the query most completely."""
     terms = query_terms(query)
     scored = []
     for s in series:
@@ -342,18 +349,27 @@ def rank_kalshi_series(series, query, top_n=12):
         matched = sum(1 for t in terms if term_in(t, title))
         if matched > 0:
             scored.append((matched, -len(title), ticker))
+    if not scored:
+        return []
+    # Keep only the stronger half of the match distribution (self-scaling so a
+    # query whose best match is weak stays permissive). For 'fed rate cut' the
+    # best match is 3, floor is 2, so single-term noise ('Mortgage rate') drops
+    # while the Fed-rate complex is retained and ranked by completeness.
+    max_matched = max(item[0] for item in scored)
+    floor = max(1, (max_matched + 1) // 2)
+    scored = [item for item in scored if item[0] >= floor]
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
     out, seen = [], set()
-    for _, _, ticker in scored:
+    for matched, _, ticker in scored:
         if ticker not in seen:
             seen.add(ticker)
-            out.append(ticker)
+            out.append((ticker, matched))
         if len(out) >= top_n:
             break
     return out
 
 
-def fetch_kalshi_series_markets(ticker, limit, fetch_books=False):
+def fetch_kalshi_series_markets(ticker, limit, fetch_books=False, series_match=None):
     params = urllib.parse.urlencode({
         "series_ticker": ticker,
         "status": "open",
@@ -361,7 +377,13 @@ def fetch_kalshi_series_markets(ticker, limit, fetch_books=False):
         "limit": min(1000, max(1, limit * 5)),
     })
     data = fetch_json(f"{KALSHI}/markets?{params}")
-    return [normalize_kalshi_market(m, fetch_books=fetch_books) for m in (data.get("markets") or [])]
+    rows = []
+    for m in (data.get("markets") or []):
+        row = normalize_kalshi_market(m, fetch_books=fetch_books)
+        if series_match is not None:
+            row["series_match"] = series_match
+        rows.append(row)
+    return rows
 
 
 def search_kalshi(query, limit, max_pages, fetch_books=False, series_tickers=None, categories=None):
@@ -373,17 +395,20 @@ def search_kalshi(query, limit, max_pages, fetch_books=False, series_tickers=Non
     rows = []
     seen = set()
     cap = max(limit * 4, 30)
+    full_match = len(query_terms(query))
 
-    tickers = list(series_tickers) if series_tickers else []
-    if not tickers:
+    if series_tickers:
+        # Explicit series are a deliberate choice: treat as fully relevant.
+        ranked = [(ticker, full_match) for ticker in series_tickers]
+    else:
         try:
-            tickers = rank_kalshi_series(fetch_kalshi_series(categories), query)
+            ranked = rank_kalshi_series(fetch_kalshi_series(categories), query)
         except Exception:
-            tickers = []
+            ranked = []
 
-    for ticker in tickers:
+    for ticker, score in ranked:
         try:
-            for row in fetch_kalshi_series_markets(ticker, limit, fetch_books):
+            for row in fetch_kalshi_series_markets(ticker, limit, fetch_books, series_match=score):
                 key = row.get("ticker")
                 if key and key in seen:
                     continue
@@ -410,7 +435,9 @@ def search_kalshi(query, limit, max_pages, fetch_books=False, series_tickers=Non
         data = fetch_json(f"{KALSHI}/markets?{urllib.parse.urlencode(params)}")
         for market in data.get("markets") or []:
             if contains_query(market, query):
-                rows.append(normalize_kalshi_market(market, fetch_books=fetch_books))
+                row = normalize_kalshi_market(market, fetch_books=fetch_books)
+                row["series_match"] = full_match  # matched all query terms locally
+                rows.append(row)
                 if len(rows) >= limit:
                     return rows
         cursor = data.get("cursor") or ""
@@ -508,7 +535,13 @@ def main():
         and (row.get("liquidity") or 0) >= args.min_liquidity
         and (row.get("confidence_score") or 0) >= args.min_confidence
     ]
-    rows.sort(key=quality_key, reverse=True)
+    # Rank by query relevance first (how completely a Kalshi series title matched
+    # the query), then by price-signal quality. This keeps a high-volume but
+    # off-query market (e.g. a rate-hike market for a "rate cut" query) from
+    # outranking the on-query market. Non-Kalshi rows come from relevance-ranked
+    # searches already, so they default to full relevance.
+    nterms = len(query_terms(args.query))
+    rows.sort(key=lambda row: (row.get("series_match", nterms),) + quality_key(row), reverse=True)
 
     if args.json:
         print(json.dumps({

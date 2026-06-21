@@ -79,5 +79,24 @@ def test_rank_kalshi_series_orders_by_title_match():
 
     ranked = module.rank_kalshi_series(series, "fed rate cut")
 
-    # Best title match first; the tennis series (zero term matches) is excluded.
-    assert ranked == ["KXRATECUT", "KXFED"]
+    # Returns (ticker, match_count) pairs, best match first; the tennis series
+    # (zero term matches) is excluded.
+    assert ranked == [("KXRATECUT", 3), ("KXFED", 2)]
+
+
+def test_rank_kalshi_series_keeps_best_match_above_partial_and_drops_noise():
+    # Regression for the rate-hike-outranks-rate-cut bug: a partial-match series
+    # ("Next Fed rate hike" shares fed+rate) must rank below the complete match,
+    # and a single-term noise series ("Mortgage rate") is dropped entirely.
+    series = [
+        {"ticker": "FEDHIKE", "title": "Next Fed rate hike"},
+        {"ticker": "KXRATECUT", "title": "Fed rate cut"},
+        {"ticker": "KXMORT", "title": "Mortgage rate"},
+    ]
+
+    ranked = module.rank_kalshi_series(series, "fed rate cut")
+    tickers = [ticker for ticker, _ in ranked]
+
+    assert ranked[0] == ("KXRATECUT", 3)
+    assert tickers.index("KXRATECUT") < tickers.index("FEDHIKE")
+    assert "KXMORT" not in tickers
