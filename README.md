@@ -11,10 +11,12 @@ This repository is designed to work as:
 ## What It Does
 
 - Searches Polymarket International, Polymarket US, and Kalshi public market-data endpoints.
+- Finds Kalshi markets via series-title discovery (Kalshi has no full-text market search), with a paging fallback for niche topics.
 - Normalizes probabilities from bid/ask midpoint when available.
 - Falls back to displayed outcome price or last trade when no clean BBO exists.
 - Returns bid, ask, last, spread, liquidity, 24h volume, URL/ticker, and price source.
 - Adds `confidence_score` and `confidence_label` so thin/noisy markets can be downweighted.
+- Reports per-source result counts (`source_counts`) so an empty venue is visible, not silently dropped.
 
 ## Quick Start
 
@@ -95,6 +97,7 @@ Use the score to rank or downweight markets. Do not treat it as calibration proo
 - Polymarket prices are decimal shares from 0.00 to 1.00.
 - Kalshi dollar-price fields are normalized to 0.00 to 1.00.
 - Kalshi orderbooks expose Yes bids and No bids; the script can derive Yes asks from No bids with `--fetch-kalshi-books`.
+- Kalshi discovery matches the query against series titles by default. Use `--kalshi-series KXFED,KXRATECUT` to target known series directly, or `--kalshi-categories Economics,Financials` to scope discovery.
 - Settlement rules matter. Similar markets can resolve differently.
 - Public APIs can change; see `references/api-cheatsheet.md` for endpoint notes.
 
