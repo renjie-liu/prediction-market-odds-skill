@@ -49,13 +49,15 @@ Base URL:
 
 Useful endpoints:
 
+- `GET /series` (no params returns the full series catalog; each entry has a descriptive `title` and `category`)
+- `GET /series?category={category}` (scope discovery to one category, e.g. `Economics`, `Financials`, `Politics`)
+- `GET /markets?series_ticker={ticker}&status=open&mve_filter=exclude` (open markets for a series)
 - `GET /markets?status=open&mve_filter=exclude&limit=100`
 - `GET /markets/{ticker}`
 - `GET /markets/{ticker}/orderbook`
 - `GET /events?status=open&with_nested_markets=true&limit=200`
-- `GET /series?category={category}&include_volume=true`
 
-Kalshi discovery is filter-first, not full-text-first. For keyword search, page through open markets/events and match locally on ticker/title/subtitle/rules.
+Kalshi discovery is filter-first, not full-text-first, so prefer **series discovery** for keyword search: fetch `/series`, match query terms against series titles (e.g. `KXRATECUT` = "Fed rate cut", `KXFED` = "Fed funds rate", `KXCPIYOY` = "Inflation"), then pull `/markets?series_ticker=...&status=open` for the best matches. This reaches topical macro/economic/political markets that blind market paging never reaches — the catalog is dominated by sports markets, so paging the first ~1000 open markets typically contains zero Fed/CPI markets. Fall back to paging open markets with local text matching only for niche topics without a descriptive series. When matching text locally, use word-aware matching so short terms like `fed` do not match substrings like "**Fed**erico".
 
 Market fields:
 

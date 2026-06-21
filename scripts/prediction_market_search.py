@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -130,8 +131,37 @@ def clean_text(*parts):
     return " ".join(str(p or "") for p in parts).strip()
 
 
+_STOPWORDS = {
+    "the", "a", "an", "of", "to", "in", "on", "for", "and", "or", "will",
+    "is", "are", "be", "by", "at", "this", "that", "next", "when", "how",
+    "what", "vs", "with", "from", "do", "does", "into", "over", "than",
+}
+
+
+def query_terms(query):
+    """Tokenize a query into meaningful lowercase terms (drops stopwords)."""
+    terms = []
+    for raw in re.split(r"\s+", (query or "").lower().strip()):
+        token = re.sub(r"[^\w%$.]+", "", raw)
+        if token and token not in _STOPWORDS and len(token) >= 2:
+            terms.append(token)
+    if terms:
+        return terms
+    fallback = (query or "").lower().strip()
+    return [fallback] if fallback else []
+
+
+def term_in(term, text):
+    """Word-aware containment: short terms match whole words only (so 'fed'
+    does not match 'Federico'); longer terms allow a prefix (so 'rate'
+    still matches 'rates')."""
+    if len(term) <= 3:
+        return re.search(r"\b" + re.escape(term) + r"\b", text) is not None
+    return re.search(r"\b" + re.escape(term), text) is not None
+
+
 def contains_query(item, query):
-    terms = [t.lower() for t in query.split() if t.strip()]
+    terms = query_terms(query)
     if not terms:
         return True
     haystack = clean_text(
@@ -145,7 +175,7 @@ def contains_query(item, query):
         item.get("rules_primary"),
         item.get("rules_secondary"),
     ).lower()
-    return all(term in haystack for term in terms)
+    return all(term_in(term, haystack) for term in terms)
 
 
 def add_common(row):
@@ -279,8 +309,95 @@ def normalize_kalshi_market(market, fetch_books=False):
     })
 
 
-def search_kalshi(query, limit, max_pages, fetch_books=False):
+def fetch_kalshi_series(categories=None):
+    """Fetch Kalshi series metadata. With no categories, one call returns the
+    full series catalog (each entry carries a descriptive `title`)."""
+    series = []
+    if categories:
+        for cat in categories:
+            try:
+                data = fetch_json(f"{KALSHI}/series?category={urllib.parse.quote(cat)}")
+                series.extend(data.get("series") or [])
+            except Exception:
+                continue
+    else:
+        data = fetch_json(f"{KALSHI}/series")
+        series = data.get("series") or []
+    return series
+
+
+def rank_kalshi_series(series, query, top_n=12):
+    """Rank series by how many query terms appear in their title, best first.
+
+    Kalshi has no full-text market search, but series titles are descriptive
+    (e.g. 'Fed rate cut', 'Fed funds rate'), so matching them is the reliable
+    way to reach topical markets without paging the sports-heavy catalog."""
+    terms = query_terms(query)
+    scored = []
+    for s in series:
+        title = (s.get("title") or "").lower()
+        ticker = s.get("ticker") or ""
+        if not ticker:
+            continue
+        matched = sum(1 for t in terms if term_in(t, title))
+        if matched > 0:
+            scored.append((matched, -len(title), ticker))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    out, seen = [], set()
+    for _, _, ticker in scored:
+        if ticker not in seen:
+            seen.add(ticker)
+            out.append(ticker)
+        if len(out) >= top_n:
+            break
+    return out
+
+
+def fetch_kalshi_series_markets(ticker, limit, fetch_books=False):
+    params = urllib.parse.urlencode({
+        "series_ticker": ticker,
+        "status": "open",
+        "mve_filter": "exclude",
+        "limit": min(1000, max(1, limit * 5)),
+    })
+    data = fetch_json(f"{KALSHI}/markets?{params}")
+    return [normalize_kalshi_market(m, fetch_books=fetch_books) for m in (data.get("markets") or [])]
+
+
+def search_kalshi(query, limit, max_pages, fetch_books=False, series_tickers=None, categories=None):
+    """Find Kalshi markets for a query.
+
+    Primary path: discover matching series (by title) and pull their open
+    markets. Fallback: page open markets and match locally, for niche topics
+    (e.g. one-off sports/entertainment markets) that lack a descriptive series."""
     rows = []
+    seen = set()
+    cap = max(limit * 4, 30)
+
+    tickers = list(series_tickers) if series_tickers else []
+    if not tickers:
+        try:
+            tickers = rank_kalshi_series(fetch_kalshi_series(categories), query)
+        except Exception:
+            tickers = []
+
+    for ticker in tickers:
+        try:
+            for row in fetch_kalshi_series_markets(ticker, limit, fetch_books):
+                key = row.get("ticker")
+                if key and key in seen:
+                    continue
+                if key:
+                    seen.add(key)
+                rows.append(row)
+        except Exception:
+            continue
+        if len(rows) >= cap:
+            break
+
+    if rows:
+        return rows
+
     cursor = ""
     for _ in range(max_pages):
         params = {
@@ -353,6 +470,8 @@ def main():
     parser.add_argument("--limit", type=int, default=10, help="Maximum rows per source before outcome expansion/filtering")
     parser.add_argument("--kalshi-pages", type=int, default=5, help="Maximum Kalshi market pages for local text search")
     parser.add_argument("--fetch-kalshi-books", action="store_true", help="Fetch Kalshi orderbooks to derive missing yes asks")
+    parser.add_argument("--kalshi-series", default=None, help="Comma-separated Kalshi series tickers to query directly, e.g. KXFED,KXRATECUT (skips title discovery)")
+    parser.add_argument("--kalshi-categories", default=None, help="Comma-separated Kalshi series categories to scope discovery, e.g. Economics,Financials (default: all)")
     parser.add_argument("--min-volume-24h", type=float, default=0.0)
     parser.add_argument("--min-liquidity", type=float, default=0.0)
     parser.add_argument("--min-confidence", type=float, default=0.0, help="Minimum signal confidence score from 0 to 100")
@@ -367,12 +486,20 @@ def main():
     if args.source in ("all", "polymarket-us"):
         jobs.append(("polymarket_us", lambda: search_polymarket_us(args.query, args.limit)))
     if args.source in ("all", "kalshi"):
-        jobs.append(("kalshi", lambda: search_kalshi(args.query, args.limit, args.kalshi_pages, args.fetch_kalshi_books)))
+        kalshi_series = [s.strip() for s in (args.kalshi_series or "").split(",") if s.strip()] or None
+        kalshi_categories = [c.strip() for c in (args.kalshi_categories or "").split(",") if c.strip()] or None
+        jobs.append(("kalshi", lambda: search_kalshi(
+            args.query, args.limit, args.kalshi_pages, args.fetch_kalshi_books,
+            series_tickers=kalshi_series, categories=kalshi_categories)))
 
+    source_counts = {}
     for name, fn in jobs:
         try:
-            rows.extend(fn())
+            fetched = fn()
+            source_counts[name] = len(fetched)
+            rows.extend(fetched)
         except Exception as exc:
+            source_counts[name] = None
             errors.append({"source": name, "error": str(exc)})
 
     rows = [
@@ -384,9 +511,23 @@ def main():
     rows.sort(key=quality_key, reverse=True)
 
     if args.json:
-        print(json.dumps({"query": args.query, "rows": rows, "errors": errors}, indent=2, sort_keys=True))
+        print(json.dumps({
+            "query": args.query,
+            "rows": rows,
+            "source_counts": source_counts,
+            "errors": errors,
+        }, indent=2, sort_keys=True))
     else:
         print_table(rows)
+        if source_counts:
+            summary = ", ".join(
+                f"{name}={'error' if count is None else count}"
+                for name, count in source_counts.items()
+            )
+            print(f"\nSources queried: {summary}")
+            empty = [name for name, count in source_counts.items() if count == 0]
+            if empty:
+                print(f"(queried OK but returned no markets: {', '.join(empty)})")
         if errors:
             print("\nErrors:", file=sys.stderr)
             for err in errors:
